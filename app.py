@@ -397,6 +397,31 @@ if "df" not in st.session_state:
     st.session_state["df"] = None
 if "drive_auto_loaded" not in st.session_state:
     st.session_state["drive_auto_loaded"] = False
+# Drive auto-refresh: which file is on screen, the newest file seen in the
+# folder, the last file an automatic load tried, and whether to keep following
+# the newest file (off after the user picks an older file by hand)
+for _key, _default in (
+    ("drive_loaded_file_id", None),
+    ("drive_seen_newest_id", None),
+    ("drive_last_auto_try_id", None),
+    ("drive_follow_latest", True),
+):
+    if _key not in st.session_state:
+        st.session_state[_key] = _default
+
+# How often an open page re-checks the Drive folder for a newer file
+DRIVE_RECHECK_SECONDS = 120
+
+
+@st.fragment(run_every=DRIVE_RECHECK_SECONDS)
+def watch_drive_folder(folder_url):
+    """Re-read the folder list now and then; rerun the page when a newer file appears."""
+    try:
+        files, _ = list_drive_files_by_time(folder_url)
+    except Exception:
+        return
+    if files and files[0][0] != st.session_state.get("drive_seen_newest_id"):
+        st.rerun(scope="app")
 if "date_options" not in st.session_state:
     st.session_state["date_options"] = []
 if "selected_date" not in st.session_state:
@@ -437,16 +462,41 @@ with st.expander("📊 Load Your Data", expanded=False):
 
         fetch_drive_button = st.button("Fetch from Drive", key="fetch_drive_main")
         auto_fetch_drive = False
-        if not drive_file and folder_url and not st.session_state["drive_auto_loaded"]:
-            auto_fetch_drive = True
-            st.session_state["drive_auto_loaded"] = True
+        newer_file_found = False
+        following_folder = not drive_file and folder_url
+        if following_folder and fetch_drive_button:
+            st.session_state["drive_follow_latest"] = True
+        if following_folder and st.session_state["drive_follow_latest"]:
+            if not st.session_state["drive_auto_loaded"]:
+                # First visit: load the newest file once
+                auto_fetch_drive = True
+                st.session_state["drive_auto_loaded"] = True
+            else:
+                # Later runs: load again only when a newer file has appeared,
+                # and try each new file automatically only once
+                try:
+                    current_files, _ = list_drive_files_by_time(folder_url)
+                except Exception:
+                    current_files = []
+                if current_files:
+                    newest_id = current_files[0][0]
+                    st.session_state["drive_seen_newest_id"] = newest_id
+                    if (newest_id != st.session_state["drive_loaded_file_id"]
+                            and newest_id != st.session_state["drive_last_auto_try_id"]):
+                        auto_fetch_drive = True
+                        newer_file_found = True
+                        st.session_state["drive_last_auto_try_id"] = newest_id
 
         if fetch_drive_button or auto_fetch_drive:
-            if auto_fetch_drive:
+            if newer_file_found and not fetch_drive_button:
+                st.info("A newer file was added to the Drive folder. Loading it...")
+            elif auto_fetch_drive:
                 st.info("Automatically loading latest file from shared Drive folder...")
             try:
                 with st.spinner("Loading Drive file..."):
-                    st.session_state["df"] = None
+                    if not newer_file_found:
+                        # On an automatic refresh keep the current data until the new file loads
+                        st.session_state["df"] = None
                     file_id = None
                     filename = None
 
@@ -467,6 +517,8 @@ with st.expander("📊 Load Your Data", expanded=False):
                         if drive_files:
                             fid, fname, fmod = drive_files[0]
                             file_id = fid
+                            st.session_state["drive_seen_newest_id"] = fid
+                            st.session_state["drive_last_auto_try_id"] = fid
                             when = f" (modified {format_drive_time(fmod)})" if fmod is not None else ""
                             st.info(f"Loading latest file from folder: {fname}{when} — by {list_method}")
                         else:
@@ -485,6 +537,7 @@ with st.expander("📊 Load Your Data", expanded=False):
                         uc = f"https://drive.google.com/uc?export=download&id={file_id}"
                         drive_bytes = download_bytes_cached(uc)
                         st.session_state["df"] = read_excel_cached(drive_bytes)
+                        st.session_state["drive_loaded_file_id"] = file_id
                         st.success("Drive file loaded successfully ✅")
                     elif filename and folder_url:
                         st.error("Could not find this spreadsheet. Check the file link and folder access, or choose it from the list below.")
@@ -519,10 +572,18 @@ with st.expander("📊 Load Your Data", expanded=False):
                                 uc = f"https://drive.google.com/uc?export=download&id={selected_fid}"
                                 drive_bytes = download_bytes_cached(uc)
                                 st.session_state["df"] = read_excel_cached(drive_bytes)
+                            st.session_state["drive_loaded_file_id"] = selected_fid
+                            # Picking an older file stops automatic switching to the newest one
+                            st.session_state["drive_follow_latest"] = selected_fid == files[0][0]
                             st.success(f"Loaded: {selected_name or selected_fid} ✅")
                         except Exception as e:
                             st.error(f"Failed to load selected file: {e}")
                 st.caption("To delete a file, manage it in Google Drive.")
+
+        if following_folder and st.session_state["drive_follow_latest"]:
+            # Keep watching the folder while the page is open
+            watch_drive_folder(folder_url)
+            st.caption(f"The folder is checked every {DRIVE_RECHECK_SECONDS // 60} minutes; a newer file loads by itself.")
     else:
         # Upload Excel File option
         uploaded_file = st.file_uploader("Upload Excel File", type=["xlsx", "xls"])
